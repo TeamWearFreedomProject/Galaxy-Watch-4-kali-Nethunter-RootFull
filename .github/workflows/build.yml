@@ -1,0 +1,107 @@
+name: Build NetHunter Fresh (experimental)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: 'Kali userspace architecture (armhf recommended for first test)'
+        type: choice
+        options: [armhf, arm64]
+        default: armhf
+      rootfs:
+        description: 'Kali root filesystem size'
+        type: choice
+        options: [minimal, nano, full]
+        default: minimal
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nethunter-fresh-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NH_ARCH: ${{ inputs.arch || 'armhf' }}
+      NH_ROOTFS: ${{ inputs.rootfs || 'minimal' }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git python3 python3-requests python3-yaml zip unzip curl wget rsync xz-utils
+          df -h .
+      - name: Fetch official NetHunter installer
+        run: |
+          git clone --depth 1 https://gitlab.com/kalilinux/nethunter/build-scripts/kali-nethunter-installer.git upstream
+          cd upstream
+          printf 'n\nn\n' | bash ./bootstrap.sh
+          git rev-parse HEAD | tee ../upstream-commit.txt
+          git -C kernels rev-parse HEAD | tee ../kernels-commit.txt
+          python3 build.py --help
+      - name: Build rooted Wear OS installer without kernel replacement
+        working-directory: upstream
+        run: |
+          python3 build.py --generic "$NH_ARCH" --wearos --rootfs "$NH_ROOTFS" --no-installer --no-branding
+          find . -maxdepth 1 -name '*.zip' -printf '%f %s bytes\n'
+      - name: Validate package and prepare release
+        run: |
+          mkdir -p dist
+          mapfile -t zips < <(find upstream -maxdepth 1 -type f -name '*.zip')
+          if [ "${#zips[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one upstream installer ZIP"
+            exit 1
+          fi
+          export SRC_ZIP="${zips[0]}"
+          python3 - <<'PY'
+          import os, zipfile
+          p = os.environ["SRC_ZIP"]
+          if os.path.getsize(p) >= 2 * 1024**3:
+              raise SystemExit("Release assets must be smaller than 2 GiB; use minimal/nano")
+          with zipfile.ZipFile(p) as z:
+              names = z.namelist()
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit(f"Corrupt ZIP member: {bad}")
+              if not any(n.endswith("META-INF/com/google/android/update-binary") or n == "module.prop" for n in names):
+                  raise SystemExit("No recognizable Android/Magisk installer entry point")
+              if not any("kalifs" in n.lower() or "rootfs" in n.lower() for n in names):
+                  raise SystemExit("No recognizable Kali rootfs payload")
+              for n in names:
+                  base = n.rstrip("/").split("/")[-1].lower()
+                  if base in {"boot.img", "vendor_boot.img", "init_boot.img", "recovery.img", "image.gz", "image.gz-dtb", "zimage", "image"}:
+                      raise SystemExit(f"Unexpected kernel/boot payload: {n}")
+              print("ZIP integrity and basic payload checks passed")
+              with open("dist/zip-contents.txt", "w") as f:
+                  f.write("\n".join(names) + "\n")
+          PY
+          name="NetHunter-Fresh-SM-R870-experimental-${NH_ARCH}-${NH_ROOTFS}.zip"
+          cp "$SRC_ZIP" "dist/$name"
+          cp upstream-commit.txt kernels-commit.txt dist/
+          (cd dist && sha256sum "$name" > SHA256SUMS)
+          cat > dist/release-notes.md <<EOF
+          Experimental rooted NetHunter Wear OS package (Lite-equivalent).
+          Target for evaluation: SM-R870 / Android 14 / existing custom 4.19 kernel / Magisk.
+          Userspace: $NH_ARCH; rootfs: $NH_ROOTFS.
+          Built using official NetHunter builder with --no-installer --no-branding.
+          This is NOT NetHunter Full kernel support. Device installation and runtime are untested.
+          Do not install until you have a verified recovery route and backup.
+          No Samsung boot image is bundled. ZIP structure validation does not prove runtime or installer compatibility.
+          Upstream installer commit: $(cat upstream-commit.txt)
+          Upstream kernel metadata commit: $(cat kernels-commit.txt)
+          EOF
+      - name: Publish directly to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="experimental-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${NH_ARCH}-${NH_ROOTFS}"
+          gh release create "$tag" dist/*.zip dist/SHA256SUMS dist/upstream-commit.txt dist/kernels-commit.txt dist/zip-contents.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "NetHunter Fresh experimental ($NH_ARCH / $NH_ROOTFS)" --notes-file dist/release-notes.md
