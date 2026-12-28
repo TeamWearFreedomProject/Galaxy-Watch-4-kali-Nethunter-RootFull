@@ -1,0 +1,73 @@
+name: Build GW4 kernel baseline (Stage 02)
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/kernel-baseline.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gw4-kernel-baseline
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      MODEL: R870
+      BASE_REV: 02a81dae857c545ea920e3dc48d7d3f06ccccbc9
+      KERNEL_REV: 64259d4812dc6eb88abeb9cfc59f872a52eb635d
+    steps:
+      - name: Prepare runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman git curl tar gzip zip python3
+          df -h .
+          podman info
+      - name: Fetch pinned GW4 build system
+        run: |
+          git init upstream
+          git -C upstream fetch --depth 1 https://github.com/NoszonyLab/gw4-oneui6-downgrade.git "$BASE_REV"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$BASE_REV"
+          cat upstream/kernel/source.txt
+      - name: Download original cross toolchain and source
+        working-directory: upstream
+        run: |
+          bash build.sh toolchain
+          bash build.sh source
+          test "$(git -C work/kernel rev-parse HEAD)" = "$KERNEL_REV"
+      - name: Reproduce existing R870 4.19 kernel
+        working-directory: upstream
+        run: bash build.sh kernel
+      - name: Collect kernel and matching modules (not flashable)
+        run: |
+          set -euo pipefail
+          mkdir -p dist payload
+          out=upstream/work/out
+          test -s "$out/arch/arm64/boot/Image"
+          test -s "$out/.config"
+          cp "$out/arch/arm64/boot/Image" payload/Image
+          gzip -n -9 -c payload/Image > payload/Image.gz
+          cp "$out/.config" payload/kernel.config
+          for module in drivers/net/wireless/infineon/ifxdhd/ifxdhd.ko drivers/video/backlight/lcd.ko; do
+            test -s "$out/$module"
+            cp "$out/$module" payload/
+          done
+          printf 'Build system: %s\nKernel source: %s\nModel: SM-R870\n' "$BASE_REV" "$KERNEL_REV" > payload/build-provenance.txt
+          grep -E '^(CONFIG_(ARM64|COMPAT|MODULES|MODVERSIONS|IKCONFIG|IKCONFIG_PROC|TUN|NAMESPACES|NET_NS|CGROUPS|USB_GADGET|CFG80211|MAC80211|NETFILTER|BLK_DEV_LOOP)=|# CONFIG_(ARM64|COMPAT|MODULES|MODVERSIONS|IKCONFIG|IKCONFIG_PROC|TUN|NAMESPACES|NET_NS|CGROUPS|USB_GADGET|CFG80211|MAC80211|NETFILTER|BLK_DEV_LOOP) is not set)' payload/kernel.config | tee dist/config-audit.txt || true
+          (cd payload && sha256sum Image Image.gz kernel.config ifxdhd.ko lcd.ko > SHA256SUMS)
+          tar -C payload -czf dist/GW4-R870-kernel-baseline.tar.gz .
+          (cd dist && sha256sum GW4-R870-kernel-baseline.tar.gz config-audit.txt > SHA256SUMS)
+      - name: Publish build-only baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="kernel-baseline-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "SM-R870 4.19 kernel baseline (build only)" \
+            --notes "Reproduces pinned NoszonyLab R870 kernel with matching Wi-Fi and LCD modules. Not a boot image or Magisk module. DO NOT FLASH. No new NetHunter kernel features have been enabled. The next stage requires comparing the running configuration and validating boot rollback independently."
