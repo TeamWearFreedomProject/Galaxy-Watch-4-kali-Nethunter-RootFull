@@ -1,0 +1,75 @@
+name: Package GW4 boot preparation (Stage 04)
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/kernel-prepare.yml', 'scripts/prepare-stage04.sh']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CANDIDATE_TAG: kernel-compat-52758872889-1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils-aarch64-linux-gnu kmod zip
+      - name: Download and verify Stage 03 candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p download source
+          gh release download "$CANDIDATE_TAG" --repo "$GITHUB_REPOSITORY" --dir download
+          (cd download && sha256sum -c SHA256SUMS)
+          tar -xzf download/GW4-R870-kernel-compat-stage03.tar.gz -C source
+          (cd source && sha256sum -c SHA256SUMS)
+          grep -Fx 'Model: SM-R870' source/build-provenance.txt
+          grep -Fx 'Kernel source: 64259d4812dc6eb88abeb9cfc59f872a52eb635d' source/build-provenance.txt
+      - name: Prepare device-local boot builder
+        run: |
+          set -euo pipefail
+          sh -n scripts/prepare-stage04.sh
+          mkdir -p dist/GW4-R870-Stage04/payload
+          p=dist/GW4-R870-Stage04
+          cp scripts/prepare-stage04.sh "$p/"
+          cp source/Image source/kernel.config source/build-provenance.txt "$p/payload/"
+          for m in ifxdhd lcd; do
+            test -z "$(modinfo -F signer "source/$m.ko")"
+            aarch64-linux-gnu-strip --strip-debug -o "$p/payload/$m.ko" "source/$m.ko"
+            test "$(modinfo -F vermagic "source/$m.ko")" = "$(modinfo -F vermagic "$p/payload/$m.ko")"
+            diff <(modprobe --dump-modversions "source/$m.ko" | sort) <(modprobe --dump-modversions "$p/payload/$m.ko" | sort)
+          done
+          (cd "$p/payload" && sha256sum Image ifxdhd.ko lcd.ko kernel.config build-provenance.txt > SHA256SUMS)
+          cat > "$p/README.txt" <<'EOF'
+          SM-R870 / R870XXS2JZG3 / existing 4.19.325-cip137-st21.
+          This is a preparation tool, NOT a Magisk install zip and NOT a flashable boot image.
+          The script reads current boot, makes a local backup, prepares a candidate,
+          and verifies the repacked kernel, ramdisk, DTB, modules and other components.
+          It NEVER writes to any block device and does not reboot.
+          Current device-specific boot/firmware stays on the watch; don't upload it to GitHub.
+          Extract this zip on the PC, then:
+            ./adb push -Z ./GW4-R870-Stage04 /data/local/tmp/
+            ./adb shell "su -c 'sh /data/local/tmp/GW4-R870-Stage04/prepare-stage04.sh'"
+          Report all output, including the WORK directory and checksums. Do not flash yet.
+          EOF
+          (cd dist && zip -q -r GW4-R870-Stage04-prepare.zip GW4-R870-Stage04)
+          (cd dist && sha256sum GW4-R870-Stage04-prepare.zip > SHA256SUMS)
+      - name: Publish preparation tool
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="kernel-prepare-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/GW4-R870-Stage04-prepare.zip dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "SM-R870 Stage 04 — boot preparation (no flashing)" \
+            --notes "Device-local boot candidate preparation using the successful Stage 03 kernel. No Samsung firmware distributed. Verifies payload and original boot, retains existing DTB and Magisk/TEE overlay, updates matching Wi-Fi and LCD modules, then re-unpacks the candidate. No automatic writes or reboot. Actual device execution and boot compatibility remain untested."
