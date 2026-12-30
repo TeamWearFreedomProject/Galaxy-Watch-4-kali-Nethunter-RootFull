@@ -1,0 +1,80 @@
+name: Package GW4 kernel Magisk installer (Stage 05)
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/kernel-magisk.yml', 'magisk-kernel/customize.sh']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PREP_TAG: kernel-prepare-52763784556-1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and unpack Stage 04 package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p download extracted
+          gh release download "$PREP_TAG" --repo "$GITHUB_REPOSITORY" --dir download
+          (cd download && sha256sum -c SHA256SUMS)
+          unzip -q download/GW4-R870-Stage04-prepare.zip -d extracted
+          (cd extracted/GW4-R870-Stage04/payload && sha256sum -c SHA256SUMS)
+      - name: Build official-format Magisk installer ZIP
+        run: |
+          set -euo pipefail
+          mkdir -p package/META-INF/com/google/android dist
+          cp -r extracted/GW4-R870-Stage04/payload package/
+          cp extracted/GW4-R870-Stage04/prepare-stage04.sh package/
+          cp magisk-kernel/customize.sh package/
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/topjohnwu/Magisk/v31.1/scripts/module_installer.sh -o package/META-INF/com/google/android/update-binary
+          test "$(git hash-object package/META-INF/com/google/android/update-binary)" = 28b48e580a9b605038bd3de15c5aba08d2258b14
+          chmod 755 package/META-INF/com/google/android/update-binary
+          printf '#MAGISK\n' > package/META-INF/com/google/android/updater-script
+          cat > package/module.prop <<'EOF'
+          id=gw4_nh_kernel
+          name=GW4 NetHunter Kernel (Stage 05 Experimental)
+          version=0.5-experimental
+          versionCode=5
+          author=TeamWearFreedomProject
+          description=SM-R870 only. Installs experimental Linux compatibility kernel to boot. Disabling or removing does NOT restore previous boot. Independent recovery required.
+          EOF
+          cat > package/README.txt <<'EOF'
+          Experimental Magisk installer for SM-R870, R870XXS2JZG3, existing rooted IYI1 / 4.19.325-cip137-st21.
+          Installation WRITES THE BOOT PARTITION; it is not a normal reversible overlay.
+          It automatically reads current boot, verifies/rebuilds it using the hardware-tested Stage 04
+          preparation tool, retains its existing DTB/Magisk/TEE overlay, and replaces the kernel and
+          matching Wi-Fi/LCD modules. It saves a verified original locally under /data/adb/gw4-kernel-backups.
+          Immediately before writing, it checks the live original hash and candidate hash. It verifies
+          full boot readback and attempts to restore the original if write verification fails.
+          No automatic reboot. A successful write does NOT prove the watch will boot.
+          A bootloop may require independent Wi-Fi recovery or Brokkr/stock firmware recovery.
+          Removing/disabling this module does NOT restore the previous kernel.
+          This ZIP contains only the rebuilt kernel, modules and scripts; no Samsung boot image.
+          Install via Magisk Modules > Install from storage or:
+            magisk --install-module /data/local/tmp/GW4-R870-NetHunter-Kernel-Stage05-experimental.zip
+          Do not install using Magisk's own Direct Install (which repatches Magisk itself).
+          EOF
+          sh -n package/customize.sh
+          sh -n package/prepare-stage04.sh
+          sh -n package/META-INF/com/google/android/update-binary
+          (cd package && zip -q -r ../dist/GW4-R870-NetHunter-Kernel-Stage05-experimental.zip .)
+          unzip -tq dist/GW4-R870-NetHunter-Kernel-Stage05-experimental.zip
+          (cd dist && sha256sum GW4-R870-NetHunter-Kernel-Stage05-experimental.zip > SHA256SUMS)
+      - name: Publish experimental Magisk installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="kernel-magisk-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "SM-R870 NetHunter kernel — experimental Magisk installer (Stage 05)" \
+            --notes "WARNING: writes boot when installed through Magisk; removal does not restore the kernel. Stage 04 preparation succeeded on target hardware, but Stage 05 flashing and reboot are not yet hardware-tested. Preserves existing DTB, Magisk and TEE overlay; backs up current boot, validates candidate, checks full readback, and attempts restoration on verification failure. No automatic reboot. Independent recovery required. Generic Linux compatibility candidate, not a complete NetHunter Full hardware-feature port. No proprietary boot image included."
